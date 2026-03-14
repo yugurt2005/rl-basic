@@ -1,159 +1,226 @@
-import os
-import random
-
 import gymnasium as gym
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import plotext as plx
 import seaborn as sns
-import torch
-from rich import box as rich_box
-from rich.columns import Columns
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
+from matplotlib import pyplot as plt
+from gymnasium.spaces import Box, Discrete
+from pathlib import Path
+import json
 
-from reinforce import REINFORCE
-
-VIDEO_DIR = "videos"
-os.makedirs(VIDEO_DIR, exist_ok=True)
-
-TOTAL_EPISODES = int(5e3)
-RECORD_INTERVAL = 1000
-
-console = Console()
+from a2c import A2C
 
 
-def show_tui_stats(rewards: list[float], episode: int) -> None:
-    """Render a terminal histogram + statistics table for the last RECORD_INTERVAL episodes."""
-    arr = np.array(rewards)
-    start_ep = episode - len(rewards) + 1
+EPISODES = 2000
+CHECKPOINT_EVERY = 100
+CHECKPOINT_DIR = Path("checkpoints")
+VIDEO_DIR = Path("videos")
+METRICS_PATH = CHECKPOINT_DIR / "training_metrics.json"
 
-    # ── Histogram ────────────────────────────────────────────────────────────
-    plx.clf()
-    plx.theme("dark")
-    plx.hist(arr.tolist(), bins=20, label="reward")
-    plx.title(f"Reward Distribution  (ep {start_ep} – {episode})")
-    plx.xlabel("Reward")
-    plx.ylabel("Count")
-    plx.show()
+env = gym.make("LunarLander-v3")
 
-    # ── Stats table ──────────────────────────────────────────────────────────
-    q1, median, q3 = np.percentile(arr, [25, 50, 75])
-    iqr = q3 - q1
 
-    table = Table(
-        title=f"[bold]Reward Statistics[/bold]  ep {start_ep} – {episode}",
-        box=rich_box.ROUNDED,
-        show_header=True,
-        header_style="bold magenta",
+def record_policy_video(a2c: A2C, episode: int, video_dir: Path) -> None:
+    eval_env = gym.make("LunarLander-v3", render_mode="rgb_array")
+    record_env = gym.wrappers.RecordVideo(
+        eval_env,
+        video_folder=str(video_dir),
+        episode_trigger=lambda _: True,
+        name_prefix=f"lunarlander_episode_{episode}",
+        disable_logger=True,
     )
-    table.add_column("Metric", style="cyan", min_width=12)
-    table.add_column("Value", style="bright_green", justify="right", min_width=10)
+    try:
+        state, _ = record_env.reset(seed=episode)
+        ended = False
+        while not ended:
+            action, _, _, _ = a2c.select(state)
+            state, _, terminated, truncated, _ = record_env.step(action)
+            ended = terminated or truncated
+    finally:
+        record_env.close()
 
-    rows = [
-        ("Mean",     f"{arr.mean():.2f}"),
-        ("Std Dev",  f"{arr.std():.2f}"),
-        ("Min",      f"{arr.min():.2f}"),
-        ("Q1 (25%)", f"{q1:.2f}"),
-        ("Median",   f"{median:.2f}"),
-        ("Q3 (75%)", f"{q3:.2f}"),
-        ("Max",      f"{arr.max():.2f}"),
-        ("IQR",      f"{iqr:.2f}"),
-    ]
-    for label, value in rows:
-        table.add_row(label, value)
 
-    # ── ASCII box-and-whisker ─────────────────────────────────────────────────
-    lo, hi = arr.min(), arr.max()
-    span = hi - lo if hi != lo else 1.0
-    width = 50
+def get_resume_episode(checkpoint_path: Path) -> int:
+    # Expected checkpoint format: a2c_episode_<N>.pt
+    return int(checkpoint_path.stem.rsplit("_", maxsplit=1)[-1])
 
-    def to_pos(v: float) -> int:
-        return round((v - lo) / span * (width - 1))
 
-    p_min, p_q1, p_med, p_q3, p_max = (to_pos(v) for v in (lo, q1, median, q3, hi))
+def load_metrics(metrics_path: Path) -> tuple[list[float], list[float], list[float], list[float]]:
+    if not metrics_path.exists():
+        return [], [], [], []
 
-    line = [" "] * width
-    for i in range(p_q1, p_q3 + 1):
-        line[i] = "─"
-    line[p_q1] = "├"
-    line[p_q3] = "┤"
-    line[p_med] = "┼"
-    line[p_min] = "├"
-    line[p_max] = "┤"
-    for i in range(p_min, p_q1):
-        line[i] = "─"
-    for i in range(p_q3, p_max + 1):
-        line[i] = "─"
+    with metrics_path.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
 
-    bw_str = "".join(line)
-    scale = f"{lo:.0f}" + " " * (width - len(f"{lo:.0f}") - len(f"{hi:.0f}")) + f"{hi:.0f}"
-    bw_panel = Panel(
-        f"[bright_yellow]{bw_str}[/bright_yellow]\n[dim]{scale}[/dim]",
-        title="Box-and-Whisker",
-        border_style="yellow",
+    return (
+        [float(x) for x in payload.get("episode_returns", [])],
+        [float(x) for x in payload.get("episode_actor_losses", [])],
+        [float(x) for x in payload.get("episode_critic_losses", [])],
+        [float(x) for x in payload.get("episode_entropies", [])],
     )
 
-    console.print(Columns([table, bw_panel], equal=False, expand=False))
-    console.rule(style="dim")
 
+def save_metrics(
+    metrics_path: Path,
+    episode_returns: list[float],
+    episode_actor_losses: list[float],
+    episode_critic_losses: list[float],
+    episode_entropies: list[float],
+) -> None:
+    payload = {
+        "episode_returns": episode_returns,
+        "episode_actor_losses": episode_actor_losses,
+        "episode_critic_losses": episode_critic_losses,
+        "episode_entropies": episode_entropies,
+    }
+    with metrics_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f)
 
-rewards_over_seeds: list[list[float]] = []
+def main():
+    n_steps = 5
+    avg_window = 50
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
 
-for seed in [0]:
-    torch.manual_seed(seed)
-    random.seed(seed)
-    np.random.seed(seed)
+    obs_space = env.observation_space
+    act_space = env.action_space
+    if not isinstance(obs_space, Box) or not isinstance(act_space, Discrete):
+        raise ValueError("Expected Box observation space and Discrete action space")
 
-    base_env = gym.make("LunarLander-v3", render_mode="rgb_array")
-    video_env = gym.wrappers.RecordVideo(
-        base_env,
-        video_folder=VIDEO_DIR,
-        episode_trigger=lambda ep: ep % RECORD_INTERVAL == 0,
-        name_prefix=f"lunarlander_seed{seed}",
+    obs_space_dims = obs_space.shape[0]
+    act_space_dims = int(act_space.n)
+
+    print(f"Observation space dimensions: {obs_space_dims}")
+    print(f"Action space dimensions: {act_space_dims}")
+
+    a2c = A2C(
+        obs_space_dims=obs_space_dims,
+        act_space_dims=act_space_dims,
+        n_steps=n_steps,
     )
-    wrapped_env = gym.wrappers.RecordEpisodeStatistics(video_env, 50)
+    checkpoint_paths = sorted(
+        CHECKPOINT_DIR.glob("a2c_episode_*.pt"),
+        key=get_resume_episode,
+    )
+    start_episode = 0
+    if checkpoint_paths:
+        latest_checkpoint = checkpoint_paths[-1]
+        a2c.load(str(latest_checkpoint))
+        start_episode = get_resume_episode(latest_checkpoint)
+        print(f"Loaded checkpoint: {latest_checkpoint} (resume at episode {start_episode + 1})")
+    
+    episode_returns, episode_actor_losses, episode_critic_losses, episode_entropies = load_metrics(
+        METRICS_PATH
+    )
 
-    assert wrapped_env.observation_space.shape is not None
-    assert hasattr(wrapped_env.action_space, "n")
-    obs_space_dims = wrapped_env.observation_space.shape[0]
-    action_space_dims = wrapped_env.action_space.n  # type: ignore[attr-defined]
+    if start_episode > len(episode_returns):
+        raise ValueError(
+            "Loaded checkpoint episode is ahead of saved metric history. "
+            "Please remove stale checkpoints or metrics file."
+        )
 
-    agent = REINFORCE(obs_space_dims, action_space_dims)
-    reward_over_episodes: list[float] = []
-    window: list[float] = []
+    episode_returns = episode_returns[:start_episode]
+    episode_actor_losses = episode_actor_losses[:start_episode]
+    episode_critic_losses = episode_critic_losses[:start_episode]
+    episode_entropies = episode_entropies[:start_episode]
 
-    for episode in range(TOTAL_EPISODES):
-        obs, info = wrapped_env.reset(seed=seed)
+    for episode_idx in range(start_episode, EPISODES):
+        state, _ = env.reset()
+        episode_return = 0.0
+        episode_actor_loss_sum = 0.0
+        episode_critic_loss_sum = 0.0
+        episode_entropy_sum = 0.0
+        update_steps = 0
+        entropy_steps = 0
 
-        done = False
-        while not done:
-            action = agent.sample_action(obs)
-            obs, reward, terminated, truncated, info = wrapped_env.step(action)
-            agent.rewards.append(reward)
-            done = terminated or truncated
+        ended = False
+        while not ended:
+            states = []
+            log_probs = []
+            values = []
+            rewards = []
+            entropies = []
 
-        ep_reward = float(wrapped_env.return_queue[-1])
-        reward_over_episodes.append(ep_reward)
-        window.append(ep_reward)
-        agent.update()
+            ended = False
+            for _step in range(n_steps):
+                action, log_prob, value, entropy = a2c.select(state)
+                episode_entropy_sum += entropy.item()
+                entropy_steps += 1
 
-        if episode > 0 and episode % RECORD_INTERVAL == 0:
-            show_tui_stats(window[-RECORD_INTERVAL:], episode)
-            avg = np.mean(window[-RECORD_INTERVAL:])
-            console.print(f"[bold]Episode {episode}[/bold]  avg reward (last {RECORD_INTERVAL}): [green]{avg:.1f}[/green]\n")
+                states.append(state)
+                log_probs.append(log_prob)
+                values.append(value)
+                entropies.append(entropy)
 
-    wrapped_env.close()
-    rewards_over_seeds.append(reward_over_episodes)
-    torch.save(agent.net.state_dict(), f"reinforce_policy_model_{seed}.pth")
+                state, reward, terminated, truncated, _ = env.step(action)
+                rewards.append(float(reward))
+                episode_return += float(reward)
 
+                if terminated or truncated:
+                    ended = True
+                    break
+            
+            if not ended:
+                states.append(state)
+            
+            actor_loss, critic_loss = a2c.update(states, log_probs, values, rewards, entropies)
+            episode_actor_loss_sum += actor_loss
+            episode_critic_loss_sum += critic_loss
+            update_steps += 1
+        episode_returns.append(episode_return)
+        episode_actor_losses.append(episode_actor_loss_sum / update_steps)
+        episode_critic_losses.append(episode_critic_loss_sum / update_steps)
+        episode_entropies.append(episode_entropy_sum / entropy_steps)
+        
+        episode_num = episode_idx + 1
+        if episode_num % CHECKPOINT_EVERY == 0:
+            checkpoint_path = CHECKPOINT_DIR / f"a2c_episode_{episode_num}.pt"
+            a2c.save(str(checkpoint_path))
+            save_metrics(
+                METRICS_PATH,
+                episode_returns,
+                episode_actor_losses,
+                episode_critic_losses,
+                episode_entropies,
+            )
+            record_policy_video(a2c, episode_num, VIDEO_DIR)
+            print(f"Episode {episode_num} completed, checkpoint saved: {checkpoint_path}")
 
-# ── Final matplotlib plot ────────────────────────────────────────────────────
-rewards_to_plot = [[r for r in rewards] for rewards in rewards_over_seeds]
-df1 = pd.DataFrame(rewards_to_plot).melt()
-df1.rename(columns={"variable": "episodes", "value": "reward"}, inplace=True)
-sns.set(style="darkgrid", context="talk", palette="rainbow")
-sns.lineplot(x="episodes", y="reward", data=df1).set(title="REINFORCE for LunarLander-v3")
-plt.show()
+    save_metrics(
+        METRICS_PATH,
+        episode_returns,
+        episode_actor_losses,
+        episode_critic_losses,
+        episode_entropies,
+    )
+
+    average_returns = []
+    for i in range(len(episode_returns)):
+        start = max(0, i - avg_window + 1)
+        window = episode_returns[start : i + 1]
+        average_returns.append(sum(window) / len(window))
+
+    fig, axes = plt.subplots(4, 1, figsize=(10, 16))
+
+    sns.lineplot(ax=axes[0], x=range(len(episode_actor_losses)), y=episode_actor_losses)
+    axes[0].set_title("Actor Loss (Average per Episode)")
+    axes[0].set_xlabel("Episode")
+    axes[0].set_ylabel("Loss")
+
+    sns.lineplot(ax=axes[1], x=range(len(episode_critic_losses)), y=episode_critic_losses)
+    axes[1].set_title("Critic Loss (Average per Episode)")
+    axes[1].set_xlabel("Episode")
+    axes[1].set_ylabel("Loss")
+
+    sns.lineplot(ax=axes[2], x=range(len(average_returns)), y=average_returns)
+    axes[2].set_title(f"Average Returns ({avg_window}-Episode Window)")
+    axes[2].set_xlabel("Episode")
+    axes[2].set_ylabel("Average Return")
+
+    sns.lineplot(ax=axes[3], x=range(len(episode_entropies)), y=episode_entropies)
+    axes[3].set_title("Entropy (Average per Episode)")
+    axes[3].set_xlabel("Episode")
+    axes[3].set_ylabel("Entropy")
+
+    plt.tight_layout()
+    plt.show()
+
+if __name__ == "__main__":
+    main()
