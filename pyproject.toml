@@ -5,12 +5,12 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "equinox>=0.13.6",
     "gymnasium[box2d]>=1.2.3",
+    "jax>=0.9.1",
     "matplotlib>=3.10.8",
     "moviepy>=2.2.1",
-    "pandas>=3.0.1",
-    "plotext>=5.3.2",
-    "rich>=14.3.3",
+    "optax>=0.2.7",
     "seaborn>=0.13.2",
     "torch>=2.10.0",
 ]
